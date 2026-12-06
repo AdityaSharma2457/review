@@ -24,3 +24,14 @@ python -m unittest discover -s tests -v
 ```
 
 The app demonstrates tenant scoping in a shared database. The built-in Flask server and generated development secret are for local coursework demonstrations only, not production deployment.
+
+## Run with Docker
+
+Install and open Docker Desktop, then run these commands from the project folder:
+
+```powershell
+docker build -t review-flow .
+docker run -d --name review-flow -p 5000:5000 -v review-flow-data:/app/instance review-flow
+```
+
+Open <http://localhost:5000> in your browser. The existing `instance/review_demo.sqlite3` database is included in the image and seeds the named volume the first time it is created. The volume then keeps database changes when the container is stopped or replaced. To stop and start the app later, use `docker stop review-flow` and `docker start review-flow`. To remove the container, use `docker rm -f review-flow`; the database volume remains. To remove the saved database too, run `docker volume rm review-flow-data`.
