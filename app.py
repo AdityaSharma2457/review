@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS shops (
     user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     place_id TEXT NOT NULL,
-    public_token TEXT NOT NULL UNIQUE
+    public_token TEXT NOT NULL UNIQUE,
+    total_reviews INTEGER NOT NULL DEFAULT 0,
+    unused_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS review_templates (
     id INTEGER PRIMARY KEY,
@@ -54,6 +56,8 @@ CREATE TABLE IF NOT EXISTS demo_reviews (
     created_at TEXT NOT NULL,
     published_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_unused_reviews
+ON review_templates(shop_id, used_at);
 """
 
 
@@ -71,15 +75,99 @@ def create_app(test_config=None):
     Path(app.instance_path).mkdir(parents=True, exist_ok=True)
 
     connection = sqlite3.connect(app.config["DATABASE"])
+    
     try:
+        connection.execute("PRAGMA journal_mode=WAL")
         connection.executescript(SCHEMA)
+    
         shop_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(shops)")
+            row[1] for row in connection.execute(
+                "PRAGMA table_info(shops)"
+            )
         }
+    
         if "place_id" not in shop_columns:
             connection.execute(
                 "ALTER TABLE shops ADD COLUMN place_id TEXT NOT NULL DEFAULT ''"
             )
+    
+        if "total_reviews" not in shop_columns:
+            connection.execute(
+                "ALTER TABLE shops ADD COLUMN total_reviews INTEGER NOT NULL DEFAULT 0"
+            )
+    
+        if "unused_count" not in shop_columns:
+            connection.execute(
+                "ALTER TABLE shops ADD COLUMN unused_count INTEGER NOT NULL DEFAULT 0"
+            )
+    
+        # Initialize counters only during migration
+        if (
+            "total_reviews" not in shop_columns
+            or "unused_count" not in shop_columns
+        ):
+            connection.execute("""
+                UPDATE shops
+                SET total_reviews = (
+                    SELECT COUNT(*)
+                    FROM review_templates
+                    WHERE shop_id = shops.id
+                ),
+                unused_count = (
+                    SELECT COUNT(*)
+                    FROM review_templates
+                    WHERE shop_id = shops.id
+                    AND used_at IS NULL
+                )
+            """)
+        connection.executescript("""
+        CREATE TRIGGER IF NOT EXISTS review_insert
+        AFTER INSERT ON review_templates
+        BEGIN
+            UPDATE shops
+            SET total_reviews = total_reviews + 1,
+                unused_count = unused_count +
+                    (NEW.used_at IS NULL)
+            WHERE id = NEW.shop_id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS review_used
+        AFTER UPDATE OF used_at ON review_templates
+        WHEN OLD.used_at IS NULL
+        AND NEW.used_at IS NOT NULL
+        BEGIN
+            UPDATE shops
+            SET unused_count = unused_count - 1
+            WHERE id = NEW.shop_id;
+
+            UPDATE review_templates
+            SET used_at = NULL
+            WHERE shop_id = NEW.shop_id
+            AND used_at IS NOT NULL
+            AND (
+                SELECT unused_count
+                FROM shops
+                WHERE id = NEW.shop_id
+            ) <= 10;
+
+            UPDATE shops
+            SET unused_count = total_reviews
+            WHERE id = NEW.shop_id
+            AND unused_count <= 10;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS review_delete
+        AFTER DELETE ON review_templates
+        BEGIN
+            UPDATE shops
+            SET total_reviews = total_reviews - 1,
+                unused_count = unused_count -
+                    (OLD.used_at IS NULL)
+            WHERE id = OLD.shop_id;
+        END;
+    """)
+        connection.commit()
+    
     finally:
         connection.close()
 
@@ -88,6 +176,7 @@ def create_app(test_config=None):
             g.db = sqlite3.connect(app.config["DATABASE"])
             g.db.row_factory = sqlite3.Row
             g.db.execute("PRAGMA foreign_keys = ON")
+            g.db.execute("PRAGMA busy_timeout = 5000")
         return g.db
 
     @app.teardown_appcontext
@@ -121,7 +210,12 @@ def create_app(test_config=None):
 
     def current_shop():
         return get_db().execute(
-            "SELECT id, name, place_id, public_token FROM shops WHERE user_id = ?",
+            """
+            SELECT id, name, place_id, public_token,
+                   total_reviews, unused_count
+            FROM shops
+            WHERE user_id = ?
+            """,
             (session["user_id"],),
         ).fetchone()
 
@@ -244,21 +338,11 @@ def create_app(test_config=None):
     (shop["id"],),
 ).fetchall()
 
-        unused_count = get_db().execute(
-    """
-SELECT COUNT(*) AS count
-FROM review_templates
-WHERE shop_id = ?
-AND used_at IS NULL
-    """,
-    (shop["id"],),
-).fetchone()["count"]
+        unused_count = shop["unused_count"]
         demo_url = url_for(
             "review_demo", public_token=shop["public_token"], _external=True
         )
-        qr_customer_url = url_for(
-            "review_demo", public_token=shop["public_token"], _external=True
-        )
+        qr_customer_url = demo_url
         qr = qrcode.make(qr_customer_url)
         buffer = BytesIO()
         qr.save(buffer, format="PNG")
@@ -367,9 +451,7 @@ LIMIT 5
         return redirect(
             url_for("google_review", public_token=public_token)
         )
-        return  redirect(
-    url_for("google_review", public_token=public_token)
-)
+
 
 
 
@@ -423,4 +505,4 @@ LIMIT 5
 
 
 if __name__ == "__main__":
-    create_app().run(host="0.0.0.0",debug=True)
+    create_app().run(host="0.0.0.0", debug=False)
